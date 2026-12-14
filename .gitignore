@@ -1,0 +1,13 @@
+﻿# Veri ve buyuk dosyalar (GitHub'a yuklenmez)
+damar_data/
+damar_data.zip
+*.zip
+*.pt
+*.pth
+captures_clahe4/
+captures_tahmin/
+cvat/
+_to_delete/
+runs/
+__pycache__/
+*.pyc
