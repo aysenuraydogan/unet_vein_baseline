@@ -1,14 +1,14 @@
 r"""Attention U-Net v2 for NIR vein segmentation (0=background, 1=arm, 2=vein).
 
-v1'e gore eklenenler (hepsi komut satirindan acilip kapanir, ablation icin):
-  * BatchNorm/GroupNorm'lu konvolusyon bloklari (--norm), darbogaz dropout
-  * ImageNet on-egitimli encoder secenegi: --arch smp_unet --encoder resnet34
-  * Rastgele olcekli kirpma + parlaklik/gamma/blur/gurultu artirmalari
-  * Istege bagli clDice (ince damar baglantisi), EMA, cosine LR + warmup
-  * TTA, damar olasilik esigi ve kucuk bilesen temizligi (VAL'de secilir)
-  * Goruntu bazli ortalama Dice/IoU raporu
+Additions over v1 (each can be switched on/off from the command line, for ablation):
+  * Convolution blocks with BatchNorm/GroupNorm (--norm), bottleneck dropout
+  * ImageNet-pretrained encoder option: --arch smp_unet --encoder resnet34
+  * Random scaled crop + brightness/gamma/blur/noise augmentations
+  * Optional clDice (thin vein connectivity), EMA, cosine LR + warmup
+  * TTA, vein probability threshold and small component cleanup (tuned on VAL)
+  * Per-image mean Dice/IoU report
 
-Ornek (adil kiyas icin ayni split'i kullan):
+Example (use the same split for a fair comparison):
     python attention_unet_v2.py --data-root ".\damar_data\final_dataset" \
         --allow-unpaired --deduplicate --exclude-conflicts \
         --reuse-splits ".\damar_data\runs\attention_unet_tversky\splits.csv" \
@@ -39,7 +39,7 @@ from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 
 
-# VS Code'da Run Python File kullanacaksan SADECE bu yolu degistirebilirsin.
+# If you use VS Code's Run Python File, this path is the ONLY thing you need to change.
 
 DATA_ROOT = r"C:\Users\aysen\Desktop\data_set\final_dataset"
 
@@ -71,40 +71,40 @@ def write_json(path, obj):
 
 
 def matching_key(path):
-    # Eslesen adlar: abc.png/abc.png veya abc_image.png/abc_mask.png.
-    # Ayni anahtara iki dosya gelirse sessizce secmek yerine hata verilir.
+    # Matching names: abc.png/abc.png or abc_image.png/abc_mask.png.
+    # If two files map to the same key, raise an error instead of silently picking one.
     return re.sub(r"(?:[_-](?:image|img|mask|label|seg|preprocessed|nir))+$",
                   "", Path(path).stem.lower())
 
 
 def index_files(folder):
     if not folder.is_dir():
-        raise ValueError(f"Klasor bulunamadi: {folder}")
+        raise ValueError(f"Folder not found: {folder}")
     result = {}
     for path in sorted(folder.rglob("*")):
         if path.is_file() and path.suffix.lower() in EXTENSIONS:
             key = matching_key(path)
             if key in result:
-                raise ValueError(f"Ayni eslesme anahtari: {result[key]} ve {path}. "
-                                 "Dosya adlari benzersiz olmali.")
+                raise ValueError(f"Duplicate matching key: {result[key]} and {path}. "
+                                 "File names must be unique.")
             result[key] = path
     if not result:
-        raise ValueError(f"Goruntu dosyasi bulunamadi: {folder}")
+        raise ValueError(f"Image file not found: {folder}")
     return result
 
 
 def read_mask(path):
-    # Palette ('P') PNG'lerde RGB'ye cevirmek SINIF ID'lerini bozar.
+    # Converting palette ('P') PNGs to RGB would destroy the CLASS IDs.
     with Image.open(path) as im:
         mask = np.asarray(im)
     if mask.ndim != 2:
-        raise ValueError(f"Maske tek kanalli/sinif ID'li olmali: {path}; "
-                         f"shape={mask.shape}. RGB renkleri otomatik tahmin edilmez.")
+        raise ValueError(f"Mask must be single-channel with class IDs: {path}; "
+                         f"shape={mask.shape}. RGB colors are not guessed automatically.")
     values = np.unique(mask)
     if not np.isin(values, [0, 1, 2]).all():
-        raise ValueError(f"Maske {path}: degerler={values.tolist()[:20]}. "
-                         "Bu kod 0=arka plan, 1=kol, 2=damar bekliyor. "
-                         "0/255 maskeyi /255 ile cevirme; once etiket duzenini dogrula.")
+        raise ValueError(f"Mask {path}: degerler={values.tolist()[:20]}. "
+                         "This code expects 0=background, 1=arm, 2=vein. "
+                         "Do not convert a 0/255 mask with /255; check the label layout first.")
     return mask.astype(np.uint8)
 
 
@@ -119,44 +119,44 @@ def collect_pairs(root, image_folder, mask_folder, groups_csv, allow_unpaired=Fa
                  [{"image": "", "mask": masks[k].relative_to(root).as_posix(),
                    "reason": "no_matching_image"} for k in extra])
     if (missing or extra) and not allow_unpaired:
-        raise ValueError(f"Tum dosyalar eslesmedi. Maskesiz={len(missing)} "
-                         f"ornek={missing[:5]}; goruntusuz={len(extra)} ornek={extra[:5]}. "
-                         "Adlari kontrol et. Sadece eslesen ciftlerle devam etmek icin "
-                         "--allow-unpaired kullan; atlanan dosyalar raporlanir.")
+        raise ValueError(f"Not all files are matched. Without mask={len(missing)} "
+                         f"ornek={missing[:5]}; without image={len(extra)} ornek={extra[:5]}. "
+                         "Check the names. To continue with matched pairs only, "
+                         "use --allow-unpaired; skipped files are reported.")
     if missing or extra:
-        print(f"UYARI: {len(missing)} maskesiz ve {len(extra)} goruntusuz dosya "
-              "egitim disinda tutuluyor. Orijinal dosyalar silinmez.")
+        print(f"WARNING: {len(missing)} files without a mask and {len(extra)} files without an image are "
+              "excluded from training. Original files are not deleted.")
     images = {k: p for k, p in images.items() if k in masks}
     if len(images) < 3:
-        raise ValueError("En az 3 eslesen goruntu-maske cifti gerekiyor.")
+        raise ValueError("At least 3 matched image-mask pairs are required.")
     groups = {}
     if groups_csv:
         with Path(groups_csv).open(encoding="utf-8-sig", newline="") as f:
             reader = csv.DictReader(f)
             if not {"image", "group"}.issubset(reader.fieldnames or []):
-                raise ValueError("groups CSV basliklari image,group olmali.")
+                raise ValueError("groups CSV headers must be image,group.")
             for row in reader:
                 key = matching_key(row["image"])
                 group = row["group"].strip()
                 if not group or key in groups:
-                    raise ValueError(f"Bos/tekrarlanan grup satiri: {row}")
+                    raise ValueError(f"Empty/duplicate group row: {row}")
                 groups[key] = group
         if set(images) - set(groups):
-            raise ValueError("groups CSV her goruntunun kisi/oturum kimligini icermeli.")
+            raise ValueError("groups CSV must contain the person/session ID of every image.")
     pairs, counts, no_vein, hashes = [], np.zeros(3, dtype=np.int64), 0, {}
     duplicates = []
     seen_members, conflict_digests = {}, set()
-    for key, image_path in tqdm(images.items(), desc="Veri kontrolu"):
+    for key, image_path in tqdm(images.items(), desc="Data check"):
         mask_path = masks[key]
         mask = read_mask(mask_path)
         with Image.open(image_path) as im:
             if im.mode in {"I", "F"} or im.mode.startswith("I;16"):
-                raise ValueError(f"8-bit olmayan NIR goruntu: {image_path}. "
-                                 "Once kontrollu bicimde 0..255 araligina normalize et.")
+                raise ValueError(f"Non-8-bit NIR image: {image_path}. "
+                                 "Normalize it to the 0..255 range in a controlled way first.")
             gray = np.asarray(im.convert("L"))
             if im.size != (mask.shape[1], mask.shape[0]):
-                raise ValueError(f"Boyut uyusmazligi: {image_path}, {mask_path}")
-        # Ayni piksel goruntusunun farkli isimli kopyalari bolmeler arasi sizmasin.
+                raise ValueError(f"Size mismatch: {image_path}, {mask_path}")
+        # Keep differently named copies of the same pixel data from leaking across splits.
         digest = hashlib.sha256(str(gray.shape).encode() + gray.tobytes()).hexdigest()
         seen_members.setdefault(digest, []).append({
             "image": image_path.relative_to(root).as_posix(),
@@ -170,15 +170,15 @@ def collect_pairs(root, image_folder, mask_folder, groups_csv, allow_unpaired=Fa
                 if exclude_conflicts:
                     conflict_digests.add(digest)
                     continue
-                raise ValueError(f"Ayni goruntunun MASKELERI FARKLI: {kept_image} ve "
-                                 f"{image_path}. Etiketleri incele veya bu goruntunun tum "
-                                 "kopyalarini disarida tutmak icin --exclude-conflicts ekle.")
+                raise ValueError(f"Copies of the same image have DIFFERENT MASKS: {kept_image} and "
+                                 f"{image_path}. Review the labels, or to exclude all "
+                                 "copies of this image, add --exclude-conflicts.")
             if groups_csv and groups[key] != kept_group:
-                raise ValueError(f"Ayni goruntunun kisi kimlikleri farkli: {kept_image} ve "
-                                 f"{image_path}. groups CSV eslestirmesini kontrol et.")
+                raise ValueError(f"Copies of the same image have different person IDs: {kept_image} and "
+                                 f"{image_path}. Check the groups CSV mapping.")
             if not deduplicate:
-                raise ValueError(f"Ayni goruntu ve maske cifti: {kept_image} ve {image_path}. "
-                                 "Kopyalari silmeden tek ornek kullanmak icin --deduplicate ekle.")
+                raise ValueError(f"Duplicate image and mask pair: {kept_image} and {image_path}. "
+                                 "To use a single copy without deleting files, add --deduplicate.")
             duplicates.append({"kept_image": kept_image.relative_to(root).as_posix(),
                                "skipped_image": image_path.relative_to(root).as_posix(),
                                "skipped_mask": mask_path.relative_to(root).as_posix(),
@@ -200,12 +200,12 @@ def collect_pairs(root, image_folder, mask_folder, groups_csv, allow_unpaired=Fa
             mask = read_mask(root / row["mask"])
             counts += np.bincount(mask.ravel(), minlength=3)
             no_vein += int(not np.any(mask == 2))
-        print(f"UYARI: {len(conflicts)} celiskili etiketli dosya ({len(conflict_digests)} "
-              "ayni goruntu grubu) tamamen disarida tutuldu; dosyalar silinmedi.")
+        print(f"WARNING: {len(conflicts)} files with conflicting labels ({len(conflict_digests)} "
+              "same-image groups) fully excluded; no files were deleted.")
     if len(pairs) < 3:
-        raise ValueError("Filtrelemeden sonra en az 3 bagimsiz goruntu-maske cifti gerekiyor.")
+        raise ValueError("At least 3 independent image-mask pairs are required after filtering.")
     if not counts[2]:
-        raise ValueError("Hicbir maskede 2=damar yok; sinif kodlarini kontrol et.")
+        raise ValueError("No mask contains 2=vein; check the class codes.")
     report = {"pairs": len(pairs), "images_without_vein": no_vein,
               "class_pixel_counts": dict(zip(CLASS_NAMES, counts.tolist())),
               "class_percent": dict(zip(CLASS_NAMES, (100 * counts / counts.sum()).tolist())),
@@ -215,20 +215,20 @@ def collect_pairs(root, image_folder, mask_folder, groups_csv, allow_unpaired=Fa
               "duplicate_files": duplicates, "conflicting_files_excluded": len(conflicts),
               "conflict_files": conflicts}
     if duplicates:
-        print(f"UYARI: {len(duplicates)} ayni goruntu-maske kopyasi bolmeden once "
-              "disarida tutuldu. Dosyalar silinmedi.")
+        print(f"WARNING: {len(duplicates)} duplicate image-mask copies (before splitting) were "
+              "excluded. No files were deleted.")
     return pairs, report
 
 
 def split_pairs(pairs, val_fraction, test_fraction, seed):
     groups = sorted({p["group"] for p in pairs})
     if len(groups) < 3:
-        raise ValueError("Train/val/test icin en az 3 ayri goruntu/grup gerekiyor.")
+        raise ValueError("Train/val/test needs at least 3 separate images/groups.")
     random.Random(seed).shuffle(groups)
     n_val = max(1, round(len(groups) * val_fraction))
     n_test = max(1, round(len(groups) * test_fraction))
     if n_val + n_test >= len(groups):
-        raise ValueError("Bu oranlarla egitim grubu kalmiyor; veri/oranlari kontrol et.")
+        raise ValueError("No training group is left with these fractions; check the data/fractions.")
     val, test = set(groups[:n_val]), set(groups[n_val:n_val + n_test])
     rows = []
     for p in pairs:
@@ -241,7 +241,7 @@ def load_reused_splits(csv_path, pairs):
     """Reuse exactly the train/val/test assignment from a previous splits.csv."""
     csv_path = Path(csv_path)
     if not csv_path.is_file():
-        raise ValueError(f"Reuse split dosyasi bulunamadi: {csv_path}")
+        raise ValueError(f"Reuse split file not found: {csv_path}")
     valid_pairs = {
         (p["image"], p["mask"]): p
         for p in pairs
@@ -252,16 +252,16 @@ def load_reused_splits(csv_path, pairs):
         required = {"image", "mask", "group", "split"}
         if not required.issubset(reader.fieldnames or []):
             raise ValueError(
-                f"Reuse splits CSV sutunlari {sorted(required)} olmali: {csv_path}"
+                f"Reuse splits CSV columns must be {sorted(required)}: {csv_path}"
             )
         for row in reader:
             split = row["split"].strip().lower()
             if split not in {"train", "val", "test"}:
-                raise ValueError(f"Gecersiz split degeri: {row}")
+                raise ValueError(f"Invalid split value: {row}")
             key = (row["image"], row["mask"])
             if key not in valid_pairs:
                 raise ValueError(
-                    "Reuse split icindeki goruntu/mask mevcut filtrelenmis veriyle eslesmiyor: "
+                    "An image/mask in the reused split does not match the current filtered data: "
                     f"{row['image']} | {row['mask']}"
                 )
             rows.append({
@@ -271,30 +271,30 @@ def load_reused_splits(csv_path, pairs):
                 "split": split,
             })
     if not rows:
-        raise ValueError("Reuse splits CSV bos.")
+        raise ValueError("Reuse splits CSV is empty.")
     counts = {s: sum(r["split"] == s for r in rows) for s in ("train", "val", "test")}
     if min(counts.values()) < 1:
-        raise ValueError(f"Reuse split train/val/test'in hepsini icermeli: {counts}")
-    print(f"Split tekrar kullaniliyor: {csv_path}")
+        raise ValueError(f"Reuse split must contain all of train/val/test: {counts}")
+    print(f"Reusing split: {csv_path}")
     print(f"  train={counts['train']} val={counts['val']} test={counts['test']}")
     return rows
 
 
 
 # =============================================================================
-# v2: veri artirma, normalizasyonlu modeller, pretrained encoder, clDice,
-#     EMA, cosine LR, TTA, damar esigi + kucuk bilesen temizligi (val'de ayarli)
+# v2: data augmentation, normalized models, pretrained encoder, clDice,
+#     EMA, cosine LR, TTA, vein threshold + small component cleanup (tuned on val)
 # =============================================================================
 
 def seed_worker(worker_id):
-    # workers>0 iken her isci farkli ama tekrarlanabilir rastgelelik alsin.
+    # With workers>0, give each worker different but reproducible randomness.
     s = torch.initial_seed() % 2**32
     random.seed(s)
     np.random.seed(s)
 
 
 def to_square(img, fill=0):
-    """En-boy oranini bozmadan kare tuvale yerlestir (ezilme yok)."""
+    """Place on a square canvas without changing the aspect ratio (no squashing)."""
     w, h = img.size
     if w == h:
         return img
@@ -324,8 +324,8 @@ class VeinDataset(Dataset):
             image.load()
         mask = Image.fromarray(read_mask(self.root / row["mask"]))
 
-        # 1) Rastgele olcekli kirpma: orijinal cozunurlukte yakinlastirir,
-        #    ince damarlar 512'ye kuculurken kaybolmasin diye en etkili artirma.
+        # 1) Random scaled crop: zooms in at the original resolution;
+        #    the most effective augmentation for keeping thin veins from vanishing at 512.
         if (self.augment and a.get("scale_min", 1.0) < 1.0
                 and random.random() < a.get("crop_prob", 0.5)):
             w, h = image.size
@@ -349,7 +349,7 @@ class VeinDataset(Dataset):
                 angle = random.uniform(-a["rotation_deg"], a["rotation_deg"])
                 image = image.rotate(angle, resample=Image.Resampling.BILINEAR, fillcolor=0)
                 mask = mask.rotate(angle, resample=Image.Resampling.NEAREST, fillcolor=0)
-            # Fotometrik artirmalar sadece goruntuye (NIR isik/kamera degiskenligi).
+            # Photometric augmentations apply to the image only (NIR lighting/camera variation).
             cj = a.get("contrast_jitter", 0)
             if cj > 0:
                 image = ImageEnhance.Contrast(image).enhance(random.uniform(1 - cj, 1 + cj))
@@ -416,7 +416,7 @@ class AttentionGate(nn.Module):
 
 
 class AttentionUNet(nn.Module):
-    """attention=False ise klasik U-Net. Sadece darbogaza dropout uygulanir."""
+    """attention=False gives a plain U-Net. Dropout is applied only at the bottleneck."""
 
     def __init__(self, base=64, norm="bn", dropout=0.0, attention=True):
         super().__init__()
@@ -452,7 +452,7 @@ class AttentionUNet(nn.Module):
 
 
 class InputNorm(nn.Module):
-    """ImageNet on-egitimli encoder icin giris standardizasyonu (gri kanal)."""
+    """Input standardization for an ImageNet-pretrained encoder (grayscale channel)."""
 
     def __init__(self, model, mean=0.449, std=0.226):
         super().__init__()
@@ -469,7 +469,7 @@ def build_model(args, pretrained=True):
     try:
         import segmentation_models_pytorch as smp
     except ImportError as exc:
-        raise SystemExit("smp mimarileri icin: pip install segmentation-models-pytorch") from exc
+        raise SystemExit("for smp architectures: pip install segmentation-models-pytorch") from exc
     cls = {"smp_unet": smp.Unet, "smp_unetpp": smp.UnetPlusPlus}[args.arch]
     weights = None if (args.encoder_weights == "none" or not pretrained) else args.encoder_weights
     model = cls(encoder_name=args.encoder, encoder_weights=weights, in_channels=1,
@@ -499,7 +499,7 @@ def soft_skel(img, iters):
 
 
 def soft_cldice_loss(p, y, iters=10, eps=1e-6):
-    """Shit et al. 2021: ince/tubuler yapilarda baglantiyi (kopuk damar) cezalandirir."""
+    """Shit et al. 2021: penalizes broken connectivity (disconnected veins) in thin/tubular structures."""
     sp, sy = soft_skel(p, iters), soft_skel(y, iters)
     tprec = ((sp * y).sum() + eps) / (sp.sum() + eps)
     tsens = ((sy * p).sum() + eps) / (sy.sum() + eps)
@@ -510,7 +510,7 @@ def segmentation_loss(logits, target, ce_weights=None, ce_weight=0.30, tversky_w
                       iou_weight=0.20, tversky_alpha=0.40, tversky_beta=0.60,
                       tversky_gamma=1.33, arm_weight=0.30, vein_weight=0.70,
                       cldice_weight=0.0, cldice_iters=10):
-    """Weighted CE + Focal Tversky + Soft IoU (+ istege bagli damar clDice)."""
+    """Weighted CE + Focal Tversky + Soft IoU (+ optional vein clDice)."""
     logits = logits.float()
     probs = logits.softmax(dim=1)
     labels = F.one_hot(target, num_classes=3).permute(0, 3, 1, 2).float()
@@ -533,7 +533,7 @@ def segmentation_loss(logits, target, ce_weights=None, ce_weight=0.30, tversky_w
     return total
 
 
-# ------------------------------------------------------------------ metrikler
+# ------------------------------------------------------------------ metrics
 
 def confusion_matrix(pred, target):
     pred = pred.to(target.device)
@@ -567,7 +567,7 @@ def fmt(value):
 # ------------------------------------------------------------------ EMA
 
 class ModelEMA:
-    """Agirliklarin ussel hareketli ortalamasi: kucuk veri setlerinde daha kararli val."""
+    """Exponential moving average of the weights: more stable validation on small datasets."""
 
     def __init__(self, model, decay):
         self.decay = decay
@@ -599,7 +599,7 @@ def run_epoch(model, loader, device, loss_kwargs, optimizer=None, scaler=None,
                 logits = model(x)
             loss = segmentation_loss(logits, y, **loss_kwargs)
             if not torch.isfinite(loss):
-                raise ValueError("Loss NaN/Inf oldu; veriyi ve ogrenme hizini kontrol et.")
+                raise ValueError("Loss became NaN/Inf; check the data and the learning rate.")
             if training:
                 scaler.scale(loss).backward()
                 if grad_clip and grad_clip > 0:
@@ -615,19 +615,19 @@ def run_epoch(model, loader, device, loss_kwargs, optimizer=None, scaler=None,
     return loss_sum / count, scores_from_confusion(cm.numpy())
 
 
-# ------------------------------------------------------------------ cikarim
+# ------------------------------------------------------------------ inference
 
 @torch.no_grad()
 def predict_probs(model, x, tta=False):
     with torch.autocast(device_type=x.device.type, enabled=x.device.type == "cuda"):
         probs = model(x).float().softmax(1)
-        if tta:  # yatay cevirme TTA: tahmini geri cevirip ortalama al
+        if tta:  # horizontal flip TTA: flip the prediction back and average
             probs = 0.5 * (probs + model(torch.flip(x, [3])).float().softmax(1).flip(3))
     return probs
 
 
 def final_prediction(probs, vein_thr=None, min_area=0):
-    """probs: [B,3,H,W] CPU tensor. vein_thr=None -> duz argmax."""
+    """probs: [B,3,H,W] CPU tensor. vein_thr=None -> plain argmax."""
     if vein_thr is None:
         pred = probs.argmax(1)
     else:
@@ -658,13 +658,13 @@ def scipy_available():
 
 
 def tune_postprocess(model, loader, device, tta, thresholds, areas, output):
-    """Damar olasilik esigi + min bilesen alani validation'da secilir (test'e dokunulmaz)."""
+    """Vein probability threshold + minimum component area are tuned on validation (test is never touched)."""
     if any(a > 0 for a in areas) and not scipy_available():
-        print("UYARI: scipy yok; kucuk bilesen temizligi atlaniyor (pip install scipy).")
+        print("WARNING: scipy not found; skipping small component cleanup (pip install scipy).")
         areas = [0]
     model.eval()
     cache = []
-    for x, y, _ in tqdm(loader, desc="Val olasiliklari"):
+    for x, y, _ in tqdm(loader, desc="Val probabilities"):
         probs = predict_probs(model, x.to(device), tta).cpu().half()
         for j in range(len(x)):
             cache.append((probs[j], y[j]))
@@ -682,8 +682,8 @@ def tune_postprocess(model, loader, device, tta, thresholds, areas, output):
             if s["iou"] is not None and (best is None or s["iou"] > best["val_vein_iou"]):
                 best = {"vein_threshold": thr, "min_vein_area": area, "val_vein_iou": s["iou"]}
     write_csv(output / "postprocess_search.csv", rows, list(rows[0]))
-    print(f"Val'de secilen son-isleme: esik={best['vein_threshold'] or 'argmax'}, "
-          f"min alan={best['min_vein_area']} px, val damar IoU={best['val_vein_iou']:.4f}")
+    print(f"Post-processing chosen on val: threshold={best['vein_threshold'] or 'argmax'}, "
+          f"min area={best['min_vein_area']} px, val vein IoU={best['val_vein_iou']:.4f}")
     return best
 
 
@@ -769,20 +769,20 @@ def evaluate_test(model, loader, device, output, previews, loss_kwargs,
                     "per_image_mean_vein_iou": per_image_mean("vein_iou"),
                     "confusion_matrix_rows_true_columns_pred": cm.tolist(),
                     "aggregation": "global pixel counts across all test images "
-                                   "(+ per_image_mean_* = goruntu bazli ortalama)",
+                                   "(+ per_image_mean_* = per-image average)",
                     "resolution": loader.dataset.size, "tta_hflip": tta,
                     "vein_threshold": vein_thr, "min_vein_area": min_area,
                     "undefined_metric_policy": "null when that metric's denominator is zero"})
     write_json(output / "test_metrics.json", metrics)
     write_csv(output / "test_per_image.csv", per_image, list(per_image[0]))
-    print("\nTEST SONUCU (ayri tutulmus test verisi)")
+    print("\nTEST RESULT (held-out test data)")
     for c in CLASS_NAMES:
         print(f"  {c:12s} Dice={fmt(metrics[c]['dice'])}  "
               f"Precision={fmt(metrics[c]['precision'])}  "
               f"Recall={fmt(metrics[c]['recall'])}  IoU={fmt(metrics[c]['iou'])}")
-    print(f"  Goruntu bazli ort. damar Dice={fmt(metrics['per_image_mean_vein_dice'])} "
+    print(f"  Per-image mean vein Dice={fmt(metrics['per_image_mean_vein_dice'])} "
           f"IoU={fmt(metrics['per_image_mean_vein_iou'])}")
-    print(f"Sonuclar: {output}")
+    print(f"Results: {output}")
 
 
 def make_scheduler(optimizer, args):
@@ -792,7 +792,7 @@ def make_scheduler(optimizer, args):
             patience=args.lr_patience, min_lr=args.min_lr)
     warm, total, floor = args.warmup_epochs, args.epochs, args.min_lr / args.lr
 
-    def lr_lambda(e):  # e = tamamlanan epoch sayisi
+    def lr_lambda(e):  # e = number of completed epochs
         if e < warm:
             return (e + 1) / warm
         t = (e - warm) / max(1, total - warm)
@@ -810,28 +810,28 @@ def main():
     parser.add_argument("--image-folder", default="preprocessed_images")
     parser.add_argument("--mask-folder", default="masks")
     parser.add_argument("--output", default="runs/attention_unet_v2")
-    parser.add_argument("--groups-csv", help="image,group sutunlu kisi/oturum dosyasi")
+    parser.add_argument("--groups-csv", help="person/session file with image,group columns")
     parser.add_argument("--allow-unpaired", action="store_true")
     parser.add_argument("--deduplicate", action="store_true")
     parser.add_argument("--exclude-conflicts", action="store_true")
     parser.add_argument("--reuse-splits",
-                        help="Onceki splits.csv bolmesini aynen kullan (deneyleri adil kiyasla)")
+                        help="Reuse a previous splits.csv exactly (fair comparison between experiments)")
     parser.add_argument("--val-fraction", type=float, default=0.15)
     parser.add_argument("--test-fraction", type=float, default=0.15)
     parser.add_argument("--size", type=int, default=512)
     parser.add_argument("--keep-aspect", action="store_true",
-                        help="Goruntuyu ezmek yerine kareye pad'le")
+                        help="Pad to a square instead of squashing the image")
     # model
     parser.add_argument("--arch", default="attention_unet",
                         choices=["attention_unet", "unet", "smp_unet", "smp_unetpp"])
     parser.add_argument("--norm", default="bn", choices=["bn", "gn", "none"],
-                        help="Eski kodla birebir ayni model icin: none")
-    parser.add_argument("--dropout", type=float, default=0.0, help="Darbogaz Dropout2d")
+                        help="Use none for a model identical to the old code")
+    parser.add_argument("--dropout", type=float, default=0.0, help="Bottleneck Dropout2d")
     parser.add_argument("--base-channels", type=int, default=64)
-    parser.add_argument("--encoder", default="resnet34", help="smp encoder adi")
-    parser.add_argument("--encoder-weights", default="imagenet", help="imagenet veya none")
-    parser.add_argument("--scse", action="store_true", help="smp decoder'da scSE attention")
-    # egitim
+    parser.add_argument("--encoder", default="resnet34", help="smp encoder name")
+    parser.add_argument("--encoder-weights", default="imagenet", help="imagenet or none")
+    parser.add_argument("--scse", action="store_true", help="scSE attention in the smp decoder")
+    # training
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--patience", type=int, default=10)
@@ -843,7 +843,7 @@ def main():
     parser.add_argument("--lr-patience", type=int, default=4)
     parser.add_argument("--min-lr", type=float, default=1e-6)
     parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--ema", type=float, default=0.0, help="EMA decay (or. 0.99); 0=kapali")
+    parser.add_argument("--ema", type=float, default=0.0, help="EMA decay (e.g. 0.99); 0=off")
     # loss
     parser.add_argument("--ce-weight", type=float, default=0.30)
     parser.add_argument("--tversky-weight", type=float, default=0.50)
@@ -857,9 +857,9 @@ def main():
     parser.add_argument("--arm-loss-weight", type=float, default=0.30)
     parser.add_argument("--vein-loss-weight", type=float, default=0.70)
     parser.add_argument("--cldice-weight", type=float, default=0.0,
-                        help="Damar clDice agirligi (toplama EK olarak; or. 0.2)")
+                        help="Vein clDice weight (ADDED to the total; e.g. 0.2)")
     parser.add_argument("--cldice-iters", type=int, default=10)
-    # artirma
+    # augmentation
     parser.add_argument("--hflip-prob", type=float, default=0.50)
     parser.add_argument("--vflip-prob", type=float, default=0.0)
     parser.add_argument("--rotation-deg", type=float, default=10.0)
@@ -869,15 +869,15 @@ def main():
     parser.add_argument("--blur-prob", type=float, default=0.0)
     parser.add_argument("--noise-std", type=float, default=0.0)
     parser.add_argument("--scale-min", type=float, default=1.0,
-                        help="Rastgele kirpma alan orani alt siniri (or. 0.5); 1=kapali")
+                        help="Lower bound of the random crop area fraction (e.g. 0.5); 1=off")
     parser.add_argument("--crop-prob", type=float, default=0.5)
-    # cikarim / son-isleme
-    parser.add_argument("--tta", action="store_true", help="Yatay cevirme TTA (val ayari+test)")
+    # inference / post-processing
+    parser.add_argument("--tta", action="store_true", help="Horizontal flip TTA (val tuning + test)")
     parser.add_argument("--tune-postprocess", action="store_true",
-                        help="Damar esigi + min bilesen alanini VAL'de ara, test'e uygula")
+                        help="Search the vein threshold + min component area on VAL, apply to test")
     parser.add_argument("--vein-threshold", type=float, default=None)
     parser.add_argument("--min-vein-area", type=int, default=0)
-    # diger
+    # other
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--previews", type=int, default=12)
@@ -888,40 +888,40 @@ def main():
 
     multiple = 32 if args.arch.startswith("smp") else 16
     if args.size < multiple or args.size % multiple:
-        parser.error(f"size {multiple}'nin kati olmali (256/384/512 gibi).")
+        parser.error(f"size must be a multiple of {multiple} (e.g. 256/384/512).")
     if min(args.batch_size, args.epochs, args.patience, args.base_channels) < 1 or args.lr <= 0:
-        parser.error("batch-size, epochs, patience, base-channels ve lr pozitif olmali.")
+        parser.error("batch-size, epochs, patience, base-channels and lr must be positive.")
     if not (0 < args.val_fraction < 1 and 0 < args.test_fraction < 1 and
             args.val_fraction + args.test_fraction < 1):
-        parser.error("val/test oranlari pozitif olmali ve toplamlari 1'den kucuk olmali.")
+        parser.error("val/test fractions must be positive and sum to less than 1.")
     if args.workers < 0 or args.previews < 0 or (args.test_only and args.check_only):
-        parser.error("workers/previews negatif olamaz; test-only ve check-only birlikte olmaz.")
+        parser.error("workers/previews cannot be negative; test-only and check-only cannot be combined.")
     if not (0.0 <= args.hflip_prob <= 1.0 and 0.0 <= args.vflip_prob <= 1.0):
-        parser.error("flip olasiliklari 0 ile 1 arasinda olmali.")
+        parser.error("flip probabilities must be between 0 and 1.")
     if args.rotation_deg < 0 or not (0.0 <= args.contrast_jitter < 1.0):
-        parser.error("rotation-deg negatif olamaz; contrast-jitter 0 ile 1 arasinda olmali.")
+        parser.error("rotation-deg cannot be negative; contrast-jitter must be between 0 and 1.")
     if not (0.05 <= args.scale_min <= 1.0) or not (0.0 <= args.ema < 1.0):
-        parser.error("scale-min 0.05..1, ema 0..1 araliginda olmali.")
+        parser.error("scale-min must be in 0.05..1 and ema in 0..1.")
 
     seed_everything(args.seed)
     root, output = Path(args.data_root).resolve(), Path(args.output).resolve()
     if not root.is_dir():
-        parser.error(f"Veri klasoru bulunamadi: {root}. --data-root veya DATA_ROOT'u duzelt.")
+        parser.error(f"Data folder not found: {root}. Fix --data-root or DATA_ROOT.")
     output.mkdir(parents=True, exist_ok=True)
     device_name = "cuda" if torch.cuda.is_available() else "cpu"
     if args.device != "auto":
         device_name = args.device
     if device_name == "cuda" and not torch.cuda.is_available():
-        parser.error("Bu ortamda CUDA kullanilamiyor; --device cpu kullan.")
+        parser.error("CUDA is not available here; use --device cpu.")
     device = torch.device(device_name)
 
     if abs(args.ce_weight + args.tversky_weight + args.iou_weight - 1.0) > 1e-6:
-        raise ValueError("ce-weight + tversky-weight + iou-weight toplami 1.0 olmali.")
+        raise ValueError("ce-weight + tversky-weight + iou-weight must sum to 1.0.")
     if args.tversky_alpha < 0 or args.tversky_beta < 0 or args.tversky_gamma <= 0:
-        raise ValueError("Tversky alpha/beta negatif olamaz; gamma pozitif olmali.")
+        raise ValueError("Tversky alpha/beta cannot be negative; gamma must be positive.")
     if min(args.ce_bg, args.ce_arm, args.ce_vein,
            args.arm_loss_weight, args.vein_loss_weight) <= 0:
-        raise ValueError("Loss class weight degerleri pozitif olmali.")
+        raise ValueError("Loss class weights must be positive.")
 
     checkpoint_path = output / "best_model.pt"
     checkpoint = None
@@ -935,7 +935,7 @@ def main():
         rows = checkpoint["split_rows"]
     else:
         if checkpoint_path.exists() or (output / "splits.csv").exists():
-            parser.error("Bu output icinde onceki deney var. Yeni --output sec veya --test-only.")
+            parser.error("This output folder already holds an experiment. Choose a new --output or use --test-only.")
         pairs, report = collect_pairs(root, args.image_folder, args.mask_folder,
                                       args.groups_csv, args.allow_unpaired,
                                       args.deduplicate, args.exclude_conflicts)
@@ -955,7 +955,7 @@ def main():
             subset = [r for r in rows if r["split"] == s]
             if not any(np.any(np.asarray(Image.fromarray(read_mask(root / r["mask"])).resize(
                     (args.size, args.size), Image.Resampling.NEAREST)) == 2) for r in subset):
-                raise ValueError(f"{s} bolmesinde yeniden boyutlandirma sonrasi damar yok.")
+                raise ValueError(f"{s} split has no vein pixels after resizing.")
         write_json(output / "data_check.json", report)
         write_csv(output / "splits.csv", rows, ["image", "mask", "group", "split"])
         write_json(output / "config.json", {**vars(args), "torch_version": str(torch.__version__),
@@ -965,10 +965,10 @@ def main():
                           if k not in {"unmatched_files", "duplicate_files", "conflict_files"}},
                          indent=2, ensure_ascii=False))
         if not args.groups_csv:
-            print("UYARI: Kisi kimligi verilmedi; bolme goruntu bazli. Ayni kisinin goruntuleri "
-                  "train ve test'e dagilabilir -> skor iyimser olur. --groups-csv kullan.")
+            print("WARNING: No person IDs given; the split is per image. Images of the same person "
+                  "may end up in both train and test -> optimistic scores. Use --groups-csv.")
         if args.check_only:
-            print("Kontrol tamamlandi. Egitim icin YENI bir --output klasoru sec.")
+            print("Check complete. Choose a NEW --output folder for training.")
             return
 
     aug = {k: getattr(args, k) for k in (
@@ -993,9 +993,9 @@ def main():
                    "tversky_gamma": args.tversky_gamma, "arm_weight": args.arm_loss_weight,
                    "vein_weight": args.vein_loss_weight, "cldice_weight": args.cldice_weight,
                    "cldice_iters": args.cldice_iters}
-    print(f"Cihaz: {device} | Model: {args.arch}"
+    print(f"Device: {device} | Model: {args.arch}"
           f"{' / ' + args.encoder if args.arch.startswith('smp') else ''} | "
-          f"Parametre: {sum(p.numel() for p in model.parameters()):,} | Giris: 1x{args.size}^2")
+          f"Parametre: {sum(p.numel() for p in model.parameters()):,} | Input: 1x{args.size}^2")
 
     if checkpoint is None:
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,
@@ -1013,7 +1013,7 @@ def main():
             val_loss, val_scores = run_epoch(eval_model, loaders["val"], device, loss_kwargs)
             score = val_scores["vein"]["iou"]
             if score is None:
-                raise ValueError("Validation damar IoU tanimsiz; maskeleri kontrol et.")
+                raise ValueError("Validation vein IoU is undefined; check the masks.")
             lr_now = optimizer.param_groups[0]["lr"]
             if args.scheduler == "plateau":
                 scheduler.step(score)
@@ -1027,7 +1027,7 @@ def main():
             history.append(record)
             write_csv(output / "training_history.csv", history, list(record))
             print(f"Epoch {epoch}/{args.epochs} | loss={train_loss:.4f}/{val_loss:.4f} | "
-                  f"lr={lr_now:.2e} | val damar Dice={fmt(val_scores['vein']['dice'])} "
+                  f"lr={lr_now:.2e} | val vein Dice={fmt(val_scores['vein']['dice'])} "
                   f"P={fmt(val_scores['vein']['precision'])} "
                   f"R={fmt(val_scores['vein']['recall'])} IoU={fmt(score)}")
             if score > best:
@@ -1042,13 +1042,13 @@ def main():
             else:
                 stale += 1
             if stale >= args.patience:
-                print(f"Early stopping: {args.patience} epoch boyunca val IoU iyilesmedi.")
+                print(f"Early stopping: {args.patience} epochs without val IoU improvement.")
                 break
         plot_history(history, output)
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
 
     model.load_state_dict(checkpoint["model_state"])
-    print(f"En iyi epoch={checkpoint['epoch']}; val damar IoU="
+    print(f"Best epoch={checkpoint['epoch']}; val vein IoU="
           f"{fmt(checkpoint.get('best_val_vein_iou'))} "
           f"Dice={fmt(checkpoint.get('best_val_vein_dice'))}")
 
@@ -1068,4 +1068,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()  # Windows DataLoader icin bu koruma gereklidir.
+    main()  # This guard is required for DataLoader on Windows.

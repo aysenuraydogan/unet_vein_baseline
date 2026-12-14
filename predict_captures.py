@@ -1,26 +1,26 @@
-"""Kendi Pi kamera goruntulerimiz icin CUBITAL modeliyle maske tahmini (pseudo-label).
+"""Mask prediction (pseudo-labels) for our own Pi camera images with the CUBITAL-trained model.
 
-Kullanim (unet_vein_baseline klasorunde):
+Usage (from the unet_vein_baseline folder):
     python predict_captures.py
     python predict_captures.py --captures captures_clahe4 --out captures_tahmin \
         --model damar_data/runs/attention_unet_tversky/best_model.pt
 
-On isleme, CUBITAL'in preprocessed_images klasoruyle ayni olacak sekilde:
-  gri -> TAM KARE (1280x720, kirpma yok) uzerinde CLAHE clip=3, tile=8x8
-  -> 90 derece saat yonunde dondur (kol yatay olsun, CUBITAL'deki gibi)
-  -> 512x512 (esneterek) -> /255 -> model -> argmax -> geri dondur -> orijinal boyut.
+Preprocessing matches CUBITAL's preprocessed_images folder:
+  gray -> CLAHE clip=3, tile=8x8 on the FULL FRAME (1280x720, no cropping)
+  -> rotate 90 degrees clockwise (arm horizontal, as in CUBITAL)
+  -> 512x512 (stretched) -> /255 -> model -> argmax -> rotate back -> original size.
 
-Ciktilar (dosya adlari = klasor adi, train_unet.py eslestirmesine uygun):
-  <out>/preprocessed_images/<ad>.png   CLAHE3 uygulanmis tam kare (egitime girecek goruntu)
-  <out>/masks/<ad>.png                 0=arka plan, 1=kol, 2=damar (tek kanal, ham deger)
-  <out>/masks_gorunur/<ad>.png         ayni maske 0/120/255 (gozle bakmak icin)
-  <out>/overlay/<ad>.jpg               yesil=kol, kirmizi=damar
-Maskeler TAHMINDIR: CVAT/Label Studio vb. ile duzeltmeden egitime koymayin.
+Outputs (file names = folder name, compatible with train_unet.py pairing):
+  <out>/preprocessed_images/<name>.png   CLAHE3 full frame (the image used for training)
+  <out>/masks/<name>.png                 0=background, 1=arm, 2=vein (single channel, raw values)
+  <out>/masks_gorunur/<name>.png         same mask as 0/120/255 (for visual inspection)
+  <out>/overlay/<name>.jpg               green=arm, red=vein
+The masks are PREDICTIONS: correct them in CVAT/Label Studio etc. before using them for training.
 """
 import argparse, glob, os
 import numpy as np, cv2, torch
 
-import attention_unet_tversky as atu   # ayni klasordeki model tanimi
+import attention_unet_tversky as atu   # model definition from the same folder
 
 
 def preprocess(bgr_or_gray):
@@ -51,7 +51,7 @@ def main():
     ap.add_argument("--captures", default="captures_clahe4")
     ap.add_argument("--out", default="captures_tahmin")
     ap.add_argument("--model", default=os.path.join("damar_data", "runs", "attention_unet_tversky", "best_model.pt"))
-    ap.add_argument("--no-rotate", action="store_true", help="kol zaten yataysa")
+    ap.add_argument("--no-rotate", action="store_true", help="if the arm is already horizontal")
     a = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -74,8 +74,8 @@ def main():
         ov[lab == 1] = (0.7 * ov[lab == 1] + 0.3 * np.array([0, 160, 0])).astype(np.uint8)
         ov[lab == 2] = (0, 0, 255)
         cv2.imwrite(os.path.join(a.out, "overlay", name + ".jpg"), ov, [cv2.IMWRITE_JPEG_QUALITY, 90])
-        print(f"{name}: kol %{100*(lab==1).mean():.1f}  damar %{100*(lab==2).mean():.2f}  maxP(damar)={pv.max():.2f}")
-    print(f"{len(files)} goruntu -> {a.out}")
+        print(f"{name}: arm %{100*(lab==1).mean():.1f}  vein %{100*(lab==2).mean():.2f}  maxP(vein)={pv.max():.2f}")
+    print(f"{len(files)} images -> {a.out}")
 
 
 if __name__ == "__main__":

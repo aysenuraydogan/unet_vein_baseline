@@ -36,7 +36,7 @@ The script belongs to a dataset workflow under the `damar_data` folder. It expec
 
 The script is configured to work from a fixed default dataset root:
 
-- `DATA_ROOT = r"C:\Users\aysen\Desktop\data_set\final_dataset"`
+- `DATA_ROOT = r"C:\path\to\data_set\final_dataset"`
 
 This default is only used if the user does not pass `--data-root`.
 
@@ -545,21 +545,21 @@ The `main()` function performs the following stages sequentially:
 In this workspace, the dataset folder is:
 
 ```text
-C:\Users\aysen\Desktop\unet_vein_baseline\damar_data\final_dataset
+C:\path\to\unet_vein_baseline\damar_data\final_dataset
 ```
 
 It contains `preprocessed_images/` and `masks/`, matching the script's default `--image-folder` and `--mask-folder`. Run this from PowerShell:
 
 ```powershell
-& "C:\Users\aysen\AppData\Local\Python\pythoncore-3.14-64\python.exe" `
-  "C:\Users\aysen\Desktop\unet_vein_baseline\damar_data\train_unet.py" `
-  --data-root "C:\Users\aysen\Desktop\unet_vein_baseline\damar_data\final_dataset"
+& "python" `
+  "C:\path\to\unet_vein_baseline\damar_data\train_unet.py" `
+  --data-root "C:\path\to\unet_vein_baseline\damar_data\final_dataset"
 ```
 
 The same command can be entered on one line:
 
 ```powershell
-& "C:\Users\aysen\AppData\Local\Python\pythoncore-3.14-64\python.exe" "C:\Users\aysen\Desktop\unet_vein_baseline\damar_data\train_unet.py" --data-root "C:\Users\aysen\Desktop\unet_vein_baseline\damar_data\final_dataset"
+& "python" "C:\path\to\unet_vein_baseline\damar_data\train_unet.py" --data-root "C:\path\to\unet_vein_baseline\damar_data\final_dataset"
 ```
 
 To locate a data root for another dataset, find the directory that contains the image and mask subdirectories. For example, if the folders are `my_dataset\nir_images` and `my_dataset\masks`, use `my_dataset` as `--data-root`, and pass `--image-folder nir_images` because the script's default image folder is `preprocessed_images`:
@@ -571,7 +571,7 @@ python .\train_unet.py --data-root "C:\path\to\my_dataset" --image-folder "nir_i
 The error `Veri klasoru bulunamadi` means the path given by `--data-root` (or the hard-coded `DATA_ROOT` when the option is omitted) does not exist. You can check the proposed path in PowerShell with:
 
 ```powershell
-Test-Path "C:\Users\aysen\Desktop\unet_vein_baseline\damar_data\final_dataset"
+Test-Path "C:\path\to\unet_vein_baseline\damar_data\final_dataset"
 ```
 
 If this prints `True`, the root directory exists. If it prints `False`, correct the path or move the dataset there. The script will next check that the configured image and mask subdirectories exist and contain matching files.

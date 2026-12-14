@@ -1,9 +1,9 @@
-"""Standart U-Net: NIR damar segmentasyonu, egitim/validation/test.
+"""Standard U-Net: NIR vein segmentation, training/validation/test.
 
-Hizli kullanim:
+Quick usage:
     python train_unet.py --data-root "C:/.../final_dataset"
-Maskeler: 0=arka plan, 1=kol, 2=damar (RGB maske kabul edilmez).
-Model standart same-padding U-Net; pretrained encoder/attention kullanmaz.
+Masks: 0=background, 1=arm, 2=vein (RGB masks are not accepted).
+The model is a standard same-padding U-Net; no pretrained encoder/attention.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 
-# VS Code'da Run Python File kullanacaksan SADECE bu yolu degistirebilirsin.
+# If you use VS Code's Run Python File, this path is the ONLY thing you need to change.
 DATA_ROOT = r"C:\Users\aysen\Desktop\data_set\final_dataset"
 CLASS_NAMES = ["background", "arm", "vein"]
 EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
@@ -53,40 +53,40 @@ def write_json(path, obj):
 
 
 def matching_key(path):
-    # Eslesen adlar: abc.png/abc.png veya abc_image.png/abc_mask.png.
-    # Ayni anahtara iki dosya gelirse sessizce secmek yerine hata verilir.
+    # Matching names: abc.png/abc.png or abc_image.png/abc_mask.png.
+    # If two files map to the same key, raise an error instead of silently picking one.
     return re.sub(r"(?:[_-](?:image|img|mask|label|seg|preprocessed|nir))+$",
                   "", Path(path).stem.lower())
 
 
 def index_files(folder):
     if not folder.is_dir():
-        raise ValueError(f"Klasor bulunamadi: {folder}")
+        raise ValueError(f"Folder not found: {folder}")
     result = {}
     for path in sorted(folder.rglob("*")):
         if path.is_file() and path.suffix.lower() in EXTENSIONS:
             key = matching_key(path)
             if key in result:
-                raise ValueError(f"Ayni eslesme anahtari: {result[key]} ve {path}. "
-                                 "Dosya adlari benzersiz olmali.")
+                raise ValueError(f"Duplicate matching key: {result[key]} and {path}. "
+                                 "File names must be unique.")
             result[key] = path
     if not result:
-        raise ValueError(f"Goruntu dosyasi bulunamadi: {folder}")
+        raise ValueError(f"Image file not found: {folder}")
     return result
 
 
 def read_mask(path):
-    # Palette ('P') PNG'lerde RGB'ye cevirmek SINIF ID'lerini bozar.
+    # Converting palette ('P') PNGs to RGB would destroy the CLASS IDs.
     with Image.open(path) as im:
         mask = np.asarray(im)
     if mask.ndim != 2:
-        raise ValueError(f"Maske tek kanalli/sinif ID'li olmali: {path}; "
-                         f"shape={mask.shape}. RGB renkleri otomatik tahmin edilmez.")
+        raise ValueError(f"Mask must be single-channel with class IDs: {path}; "
+                         f"shape={mask.shape}. RGB colors are not guessed automatically.")
     values = np.unique(mask)
     if not np.isin(values, [0, 1, 2]).all():
-        raise ValueError(f"Maske {path}: degerler={values.tolist()[:20]}. "
-                         "Bu kod 0=arka plan, 1=kol, 2=damar bekliyor. "
-                         "0/255 maskeyi /255 ile cevirme; once etiket duzenini dogrula.")
+        raise ValueError(f"Mask {path}: degerler={values.tolist()[:20]}. "
+                         "This code expects 0=background, 1=arm, 2=vein. "
+                         "Do not convert a 0/255 mask with /255; check the label layout first.")
     return mask.astype(np.uint8)
 
 
@@ -101,44 +101,44 @@ def collect_pairs(root, image_folder, mask_folder, groups_csv, allow_unpaired=Fa
                  [{"image": "", "mask": masks[k].relative_to(root).as_posix(),
                    "reason": "no_matching_image"} for k in extra])
     if (missing or extra) and not allow_unpaired:
-        raise ValueError(f"Tum dosyalar eslesmedi. Maskesiz={len(missing)} "
-                         f"ornek={missing[:5]}; goruntusuz={len(extra)} ornek={extra[:5]}. "
-                         "Adlari kontrol et. Sadece eslesen ciftlerle devam etmek icin "
-                         "--allow-unpaired kullan; atlanan dosyalar raporlanir.")
+        raise ValueError(f"Not all files are matched. Without mask={len(missing)} "
+                         f"ornek={missing[:5]}; without image={len(extra)} ornek={extra[:5]}. "
+                         "Check the names. To continue with matched pairs only, "
+                         "use --allow-unpaired; skipped files are reported.")
     if missing or extra:
-        print(f"UYARI: {len(missing)} maskesiz ve {len(extra)} goruntusuz dosya "
-              "egitim disinda tutuluyor. Orijinal dosyalar silinmez.")
+        print(f"WARNING: {len(missing)} files without a mask and {len(extra)} files without an image are "
+              "excluded from training. Original files are not deleted.")
     images = {k: p for k, p in images.items() if k in masks}
     if len(images) < 3:
-        raise ValueError("En az 3 eslesen goruntu-maske cifti gerekiyor.")
+        raise ValueError("At least 3 matched image-mask pairs are required.")
     groups = {}
     if groups_csv:
         with Path(groups_csv).open(encoding="utf-8-sig", newline="") as f:
             reader = csv.DictReader(f)
             if not {"image", "group"}.issubset(reader.fieldnames or []):
-                raise ValueError("groups CSV basliklari image,group olmali.")
+                raise ValueError("groups CSV headers must be image,group.")
             for row in reader:
                 key = matching_key(row["image"])
                 group = row["group"].strip()
                 if not group or key in groups:
-                    raise ValueError(f"Bos/tekrarlanan grup satiri: {row}")
+                    raise ValueError(f"Empty/duplicate group row: {row}")
                 groups[key] = group
         if set(images) - set(groups):
-            raise ValueError("groups CSV her goruntunun kisi/oturum kimligini icermeli.")
+            raise ValueError("groups CSV must contain the person/session ID of every image.")
     pairs, counts, no_vein, hashes = [], np.zeros(3, dtype=np.int64), 0, {}
     duplicates = []
     seen_members, conflict_digests = {}, set()
-    for key, image_path in tqdm(images.items(), desc="Veri kontrolu"):
+    for key, image_path in tqdm(images.items(), desc="Data check"):
         mask_path = masks[key]
         mask = read_mask(mask_path)
         with Image.open(image_path) as im:
             if im.mode in {"I", "F"} or im.mode.startswith("I;16"):
-                raise ValueError(f"8-bit olmayan NIR goruntu: {image_path}. "
-                                 "Once kontrollu bicimde 0..255 araligina normalize et.")
+                raise ValueError(f"Non-8-bit NIR image: {image_path}. "
+                                 "Normalize it to the 0..255 range in a controlled way first.")
             gray = np.asarray(im.convert("L"))
             if im.size != (mask.shape[1], mask.shape[0]):
-                raise ValueError(f"Boyut uyusmazligi: {image_path}, {mask_path}")
-        # Ayni piksel goruntusunun farkli isimli kopyalari bolmeler arasi sizmasin.
+                raise ValueError(f"Size mismatch: {image_path}, {mask_path}")
+        # Keep differently named copies of the same pixel data from leaking across splits.
         digest = hashlib.sha256(str(gray.shape).encode() + gray.tobytes()).hexdigest()
         seen_members.setdefault(digest, []).append({
             "image": image_path.relative_to(root).as_posix(),
@@ -152,15 +152,15 @@ def collect_pairs(root, image_folder, mask_folder, groups_csv, allow_unpaired=Fa
                 if exclude_conflicts:
                     conflict_digests.add(digest)
                     continue
-                raise ValueError(f"Ayni goruntunun MASKELERI FARKLI: {kept_image} ve "
-                                 f"{image_path}. Etiketleri incele veya bu goruntunun tum "
-                                 "kopyalarini disarida tutmak icin --exclude-conflicts ekle.")
+                raise ValueError(f"Copies of the same image have DIFFERENT MASKS: {kept_image} and "
+                                 f"{image_path}. Review the labels, or to exclude all "
+                                 "copies of this image, add --exclude-conflicts.")
             if groups_csv and groups[key] != kept_group:
-                raise ValueError(f"Ayni goruntunun kisi kimlikleri farkli: {kept_image} ve "
-                                 f"{image_path}. groups CSV eslestirmesini kontrol et.")
+                raise ValueError(f"Copies of the same image have different person IDs: {kept_image} and "
+                                 f"{image_path}. Check the groups CSV mapping.")
             if not deduplicate:
-                raise ValueError(f"Ayni goruntu ve maske cifti: {kept_image} ve {image_path}. "
-                                 "Kopyalari silmeden tek ornek kullanmak icin --deduplicate ekle.")
+                raise ValueError(f"Duplicate image and mask pair: {kept_image} and {image_path}. "
+                                 "To use a single copy without deleting files, add --deduplicate.")
             duplicates.append({"kept_image": kept_image.relative_to(root).as_posix(),
                                "skipped_image": image_path.relative_to(root).as_posix(),
                                "skipped_mask": mask_path.relative_to(root).as_posix(),
@@ -182,12 +182,12 @@ def collect_pairs(root, image_folder, mask_folder, groups_csv, allow_unpaired=Fa
             mask = read_mask(root / row["mask"])
             counts += np.bincount(mask.ravel(), minlength=3)
             no_vein += int(not np.any(mask == 2))
-        print(f"UYARI: {len(conflicts)} celiskili etiketli dosya ({len(conflict_digests)} "
-              "ayni goruntu grubu) tamamen disarida tutuldu; dosyalar silinmedi.")
+        print(f"WARNING: {len(conflicts)} files with conflicting labels ({len(conflict_digests)} "
+              "same-image groups) fully excluded; no files were deleted.")
     if len(pairs) < 3:
-        raise ValueError("Filtrelemeden sonra en az 3 bagimsiz goruntu-maske cifti gerekiyor.")
+        raise ValueError("At least 3 independent image-mask pairs are required after filtering.")
     if not counts[2]:
-        raise ValueError("Hicbir maskede 2=damar yok; sinif kodlarini kontrol et.")
+        raise ValueError("No mask contains 2=vein; check the class codes.")
     report = {"pairs": len(pairs), "images_without_vein": no_vein,
               "class_pixel_counts": dict(zip(CLASS_NAMES, counts.tolist())),
               "class_percent": dict(zip(CLASS_NAMES, (100 * counts / counts.sum()).tolist())),
@@ -197,20 +197,20 @@ def collect_pairs(root, image_folder, mask_folder, groups_csv, allow_unpaired=Fa
               "duplicate_files": duplicates, "conflicting_files_excluded": len(conflicts),
               "conflict_files": conflicts}
     if duplicates:
-        print(f"UYARI: {len(duplicates)} ayni goruntu-maske kopyasi bolmeden once "
-              "disarida tutuldu. Dosyalar silinmedi.")
+        print(f"WARNING: {len(duplicates)} duplicate image-mask copies (before splitting) were "
+              "excluded. No files were deleted.")
     return pairs, report
 
 
 def split_pairs(pairs, val_fraction, test_fraction, seed):
     groups = sorted({p["group"] for p in pairs})
     if len(groups) < 3:
-        raise ValueError("Train/val/test icin en az 3 ayri goruntu/grup gerekiyor.")
+        raise ValueError("Train/val/test needs at least 3 separate images/groups.")
     random.Random(seed).shuffle(groups)
     n_val = max(1, round(len(groups) * val_fraction))
     n_test = max(1, round(len(groups) * test_fraction))
     if n_val + n_test >= len(groups):
-        raise ValueError("Bu oranlarla egitim grubu kalmiyor; veri/oranlari kontrol et.")
+        raise ValueError("No training group is left with these fractions; check the data/fractions.")
     val, test = set(groups[:n_val]), set(groups[n_val:n_val + n_test])
     rows = []
     for p in pairs:
@@ -251,7 +251,7 @@ class DoubleConv(nn.Module):
 
 
 class UNet(nn.Module):
-    """4 pooling + 4 skip; 64/128/256/512/1024 varsayilan kanal sayilari."""
+    """4 pooling + 4 skip levels; default channel counts 64/128/256/512/1024."""
     def __init__(self, base=64):
         super().__init__()
         widths = [base * 2**i for i in range(5)]
@@ -274,7 +274,7 @@ class UNet(nn.Module):
         for up, block, skip in zip(self.up, self.decoder, reversed(skips)):
             x = up(x)
             x = block(torch.cat([skip, x], dim=1))
-        return self.head(x)  # [B,3,H,W] logits; siniflar softmax/argmax ile secilir.
+        return self.head(x)  # [B,3,H,W] logits; classes are chosen with softmax/argmax.
 
 
 def segmentation_loss(logits, target):
@@ -284,7 +284,7 @@ def segmentation_loss(logits, target):
     dims = (0, 2, 3)
     soft_dice = (2 * (probs * labels).sum(dims) + 1e-6) / (
         probs.sum(dims) + labels.sum(dims) + 1e-6)
-    # Az sayidaki damar pikseline de odaklanmak icin arka plan Dice loss'a katilmaz.
+    # Background is excluded from the Dice loss so the few vein pixels get attention.
     return ce + (1 - soft_dice[1:].mean())
 
 
@@ -325,7 +325,7 @@ def run_epoch(model, loader, device, optimizer=None, scaler=None):
                 logits = model(x)
                 loss = segmentation_loss(logits, y)
             if not torch.isfinite(loss):
-                raise ValueError("Loss NaN/Inf oldu; veriyi ve ogrenme hizini kontrol et.")
+                raise ValueError("Loss became NaN/Inf; check the data and the learning rate.")
             if training:
                 scaler.scale(loss).backward()
                 scaler.step(optimizer)
@@ -412,7 +412,7 @@ def evaluate_test(model, loader, device, output, previews):
                     "undefined_metric_policy": "null when that metric's denominator is zero"})
     write_json(output / "test_metrics.json", metrics)
     write_csv(output / "test_per_image.csv", per_image, list(per_image[0]))
-    print("\nTEST SONUCU (ayri tutulmus test verisi)")
+    print("\nTEST RESULT (held-out test data)")
     for c in CLASS_NAMES:
         print(f"  {c:12s} Dice={fmt(metrics[c]['dice'])}  "
               f"Precision={fmt(metrics[c]['precision'])}  "
@@ -420,7 +420,7 @@ def evaluate_test(model, loader, device, output, previews):
     print(f"  Foreground mean Dice={fmt(metrics['foreground_mean_dice'])}")
     print(f"  Foreground mean Precision={fmt(metrics['foreground_mean_precision'])}  "
           f"Recall={fmt(metrics['foreground_mean_recall'])}")
-    print(f"Sonuclar: {output}")
+    print(f"Results: {output}")
 
 
 def main():
@@ -429,13 +429,13 @@ def main():
     parser.add_argument("--image-folder", default="preprocessed_images")
     parser.add_argument("--mask-folder", default="masks")
     parser.add_argument("--output", default="runs/unet_baseline")
-    parser.add_argument("--groups-csv", help="image,group sutunlu kisi/oturum dosyasi")
+    parser.add_argument("--groups-csv", help="person/session file with image,group columns")
     parser.add_argument("--allow-unpaired", action="store_true",
-                        help="Eslesmeyenleri raporla, yalnizca eslesen ciftleri kullan")
+                        help="Report unmatched files, use only matched pairs")
     parser.add_argument("--deduplicate", action="store_true",
-                        help="Ayni goruntu VE maskenin kopyalarini raporla, birini kullan")
+                        help="Report copies of the same image AND mask, use one of them")
     parser.add_argument("--exclude-conflicts", action="store_true",
-                        help="Ayni goruntunun maskeleri farkliysa tum grubunu raporla ve disarida tut")
+                        help="If copies of an image have different masks, report and exclude the whole group")
     parser.add_argument("--val-fraction", type=float, default=0.15)
     parser.add_argument("--test-fraction", type=float, default=0.15)
     parser.add_argument("--size", type=int, default=512)
@@ -448,28 +448,28 @@ def main():
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--previews", type=int, default=12)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
-    parser.add_argument("--check-only", action="store_true", help="Egitmeden veri kontrolu/bolme")
-    parser.add_argument("--test-only", action="store_true", help="Kayitli best_model.pt ile testi tekrarla")
+    parser.add_argument("--check-only", action="store_true", help="Check/split the data without training")
+    parser.add_argument("--test-only", action="store_true", help="Re-run the test with the saved best_model.pt")
     args = parser.parse_args()
     if args.size < 16 or args.size % 16:
-        parser.error("size en az 16 ve 16'nin kati olmali (256/512 gibi).")
+        parser.error("size must be at least 16 and a multiple of 16 (e.g. 256/512).")
     if min(args.batch_size, args.epochs, args.patience, args.base_channels) < 1 or args.lr <= 0:
-        parser.error("batch-size, epochs, patience, base-channels ve lr pozitif olmali.")
+        parser.error("batch-size, epochs, patience, base-channels and lr must be positive.")
     if not (0 < args.val_fraction < 1 and 0 < args.test_fraction < 1 and
             args.val_fraction + args.test_fraction < 1):
-        parser.error("val/test oranlari pozitif olmali ve toplamlari 1'den kucuk olmali.")
+        parser.error("val/test fractions must be positive and sum to less than 1.")
     if args.workers < 0 or args.previews < 0 or (args.test_only and args.check_only):
-        parser.error("workers/previews negatif olamaz; test-only ve check-only birlikte kullanilamaz.")
+        parser.error("workers/previews cannot be negative; test-only and check-only cannot be used together.")
     seed_everything(args.seed)
     root, output = Path(args.data_root).resolve(), Path(args.output).resolve()
     if not root.is_dir():
-        parser.error(f"Veri klasoru bulunamadi: {root}. --data-root veya DATA_ROOT'u duzelt.")
+        parser.error(f"Data folder not found: {root}. Fix --data-root or DATA_ROOT.")
     output.mkdir(parents=True, exist_ok=True)
     device_name = "cuda" if torch.cuda.is_available() else "cpu"
     if args.device != "auto":
         device_name = args.device
     if device_name == "cuda" and not torch.cuda.is_available():
-        parser.error("Bu ortamda CUDA kullanilamiyor; --device cpu kullan.")
+        parser.error("CUDA is not available here; use --device cpu.")
     device = torch.device(device_name)
     checkpoint_path = output / "best_model.pt"
     checkpoint = None
@@ -477,11 +477,11 @@ def main():
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
         config = checkpoint["config"]
         args.size, args.base_channels = config["size"], config["base_channels"]
-        # Checkpoint bolmesi yetkili kaynak: test-only yeni bir split uretmez.
+        # The checkpoint's split is authoritative: test-only never creates a new split.
         rows = checkpoint["split_rows"]
     else:
         if checkpoint_path.exists() or (output / "splits.csv").exists():
-            parser.error("Bu output icinde onceki deney var. Yeni --output sec veya --test-only kullan.")
+            parser.error("This output folder already holds an experiment. Choose a new --output or use --test-only.")
         pairs, report = collect_pairs(root, args.image_folder, args.mask_folder,
                                       args.groups_csv, args.allow_unpaired,
                                       args.deduplicate, args.exclude_conflicts)
@@ -499,8 +499,8 @@ def main():
                 read_mask(root / r["mask"])).resize((args.size, args.size),
                 Image.Resampling.NEAREST)) == 2) for r in subset)
             if not resized_has_vein:
-                raise ValueError(f"{s} bolmesinde yeniden boyutlandirma sonrasi damar yok. "
-                                 "Grup dagilimini ve --size degerini kontrol et.")
+                raise ValueError(f"{s} split has no vein pixels after resizing. "
+                                 "Check the group distribution and the --size value.")
         write_json(output / "data_check.json", report)
         write_csv(output / "splits.csv", rows, ["image", "mask", "group", "split"])
         write_json(output / "config.json", {**vars(args), "torch_version": str(torch.__version__),
@@ -509,10 +509,10 @@ def main():
                           if k not in {"unmatched_files", "duplicate_files", "conflict_files"}},
                          indent=2, ensure_ascii=False))
         if not args.groups_csv:
-            print("UYARI: Kisi kimligi verilmedi; bolme goruntu bazli. Ayni kisinin farkli "
-                  "goruntuleri ayrilabilir. Yeni kisilerde genelleme icin --groups-csv kullan.")
+            print("WARNING: No person IDs given; the split is per image. Different images of the "
+                  "same person may land in different splits. Use --groups-csv to measure generalization to new people.")
         if args.check_only:
-            print("Kontrol tamamlandi. Egitim icin YENI bir --output klasoru sec.")
+            print("Check complete. Choose a NEW --output folder for training.")
             return
     subsets = {s: [r for r in rows if r["split"] == s] for s in ("train", "val", "test")}
     loaders = {}
@@ -522,8 +522,8 @@ def main():
                                 num_workers=args.workers, pin_memory=device_name == "cuda",
                                 generator=torch.Generator().manual_seed(args.seed))
     model = UNet(args.base_channels).to(device)
-    print(f"Cihaz: {device} | Parametre: {sum(p.numel() for p in model.parameters()):,} | "
-          f"Giris: 1x{args.size}x{args.size} | Cikis: 3x{args.size}x{args.size}")
+    print(f"Device: {device} | Parametre: {sum(p.numel() for p in model.parameters()):,} | "
+          f"Input: 1x{args.size}x{args.size} | Output: 3x{args.size}x{args.size}")
     if checkpoint is None:
         optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
         scaler = torch.amp.GradScaler("cuda", enabled=device_name == "cuda")
@@ -534,7 +534,7 @@ def main():
             val_loss, val_scores = run_epoch(model, loaders["val"], device)
             score = val_scores["vein"]["dice"]
             if score is None:
-                raise ValueError("Validation damar Dice tanimsiz; maskeleri ve cozunurlugu kontrol et.")
+                raise ValueError("Validation vein Dice is undefined; check the masks and the resolution.")
             record = {"epoch": epoch, "seconds": round(time.time() - start, 2),
                       "train_loss": train_loss, "val_loss": val_loss,
                       "train_vein_dice": train_scores["vein"]["dice"], "val_vein_dice": score,
@@ -547,7 +547,7 @@ def main():
             history.append(record)
             write_csv(output / "training_history.csv", history, list(record))
             print(f"Epoch {epoch}/{args.epochs} | loss={train_loss:.4f}/{val_loss:.4f} | "
-                  f"val damar Dice={score:.4f} "
+                  f"val vein Dice={score:.4f} "
                   f"Precision={fmt(val_scores['vein']['precision'])} "
                   f"Recall={fmt(val_scores['vein']['recall'])} "
                   f"IoU={fmt(val_scores['vein']['iou'])}")
@@ -562,17 +562,17 @@ def main():
             else:
                 stale += 1
             if stale >= args.patience:
-                print(f"Early stopping: {args.patience} epoch boyunca validation Dice iyilesmedi.")
+                print(f"Early stopping: {args.patience} epochs without validation Dice improvement.")
                 break
         plot_history(history, output)
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     model.load_state_dict(checkpoint["model_state"])
-    print(f"En iyi epoch={checkpoint['epoch']}; "
-          f"val damar Dice={checkpoint['best_val_vein_dice']:.4f} "
+    print(f"Best epoch={checkpoint['epoch']}; "
+          f"val vein Dice={checkpoint['best_val_vein_dice']:.4f} "
           f"Precision={fmt(checkpoint.get('best_val_vein_precision'))} "
           f"Recall={fmt(checkpoint.get('best_val_vein_recall'))}")
     evaluate_test(model, loaders["test"], device, output, args.previews)
 
 
 if __name__ == "__main__":
-    main()  # Windows DataLoader icin bu koruma gereklidir.
+    main()  # This guard is required for DataLoader on Windows.

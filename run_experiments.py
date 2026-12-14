@@ -1,12 +1,12 @@
-r"""Ablation calistirici: tum deneyler AYNI train/val/test bolmesini kullanir,
-sonuclar experiments_summary.csv'de toplanir. Secim VAL IoU'ya gore yapilir;
-test sutunu sadece rapor icindir (test'e bakarak model secme!).
+r"""Ablation runner: every experiment uses the SAME train/val/test split,
+results are collected in experiments_summary.csv. Selection is based on VAL IoU;
+the test column is for reporting only (never pick a model by looking at test!).
 
-Kullanim (Windows):
+Usage (Windows):
     python run_experiments.py --data-root ".\damar_data\final_dataset" ^
         --runs ".\damar_data\runs\ablation" --only E1 E2 E3
-    python run_experiments.py ... --seeds 42 7 123     # kararlilik icin 3 tekrar
-    python run_experiments.py ... --dry-run           # sadece komutlari yazdir
+    python run_experiments.py ... --seeds 42 7 123     # 3 repeats for stability
+    python run_experiments.py ... --dry-run           # only print the commands
 """
 import argparse
 import csv
@@ -25,16 +25,16 @@ LONG_TRAIN = ["--scheduler", "cosine", "--warmup-epochs", "3", "--ema", "0.99",
               "--epochs", "120", "--patience", "25"]
 INFER = ["--tta", "--tune-postprocess"]
 
-# Her deney bir oncekine TEK bir degisiklik ekler -> hangi adimin ne kazandirdigi gorulur.
+# Each experiment adds ONE change to the previous one -> shows what each step contributes.
 EXPERIMENTS = {
-    "E0_v1_baseline": ["--norm", "none"],                       # eski kodun birebir aynisi
+    "E0_v1_baseline": ["--norm", "none"],                       # identical to the old code
     "E1_batchnorm":   ["--norm", "bn"],
     "E2_bn_aug":      ["--norm", "bn", *STRONG_AUG],
     "E3_bn_aug_long": ["--norm", "bn", *STRONG_AUG, *LONG_TRAIN],
     "E4_E3_infer":    ["--norm", "bn", *STRONG_AUG, *LONG_TRAIN, *INFER],
     "E5_E4_cldice":   ["--norm", "bn", *STRONG_AUG, *LONG_TRAIN, *INFER,
                        "--cldice-weight", "0.2"],
-    # On-egitimli encoder (pip install segmentation-models-pytorch). lr daha yuksek.
+    # Pretrained encoder (pip install segmentation-models-pytorch). Higher lr.
     "E6_resnet34":    ["--arch", "smp_unet", "--encoder", "resnet34", "--scse",
                        "--lr", "3e-4", "--batch-size", "4", *STRONG_AUG, *LONG_TRAIN, *INFER],
     "E7_effb0_pi":    ["--arch", "smp_unet", "--encoder", "efficientnet-b0", "--scse",
@@ -73,12 +73,12 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data-root", required=True)
     ap.add_argument("--runs", default="runs/ablation")
-    ap.add_argument("--splits", help="Hazir splits.csv (yoksa bir kez olusturulur)")
+    ap.add_argument("--splits", help="Existing splits.csv (created once if missing)")
     ap.add_argument("--groups-csv")
-    ap.add_argument("--only", nargs="*", help="Deney adi onekleri, or. E0 E3 E6")
+    ap.add_argument("--only", nargs="*", help="Experiment name prefixes, e.g. E0 E3 E6")
     ap.add_argument("--seeds", nargs="*", type=int, default=[42])
     ap.add_argument("--extra", nargs=argparse.REMAINDER, default=[],
-                    help="Tum deneylere eklenecek ortak argumanlar (en sona yaz)")
+                    help="Common arguments added to every experiment (put them last)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -110,11 +110,11 @@ def main():
                 if args.dry_run:
                     continue
                 if (out / "splits.csv").exists():
-                    print(f"ATLANDI: {out} yarim kalmis bir deney iceriyor; klasoru sil/yeniden adlandir.")
+                    print(f"SKIPPED: {out} contains an unfinished experiment; delete/rename the folder.")
                 else:
                     result = subprocess.run(cmd)
                     if result.returncode != 0:
-                        print(f"HATA: {name} seed {seed} basarisiz (kod {result.returncode}).")
+                        print(f"ERROR: {name} seed {seed} failed (code {result.returncode}).")
             summary.append({"experiment": name, "seed": seed, **best_val(out), **test_scores(out)})
 
     if summary and not args.dry_run:
@@ -126,7 +126,7 @@ def main():
             w = csv.DictWriter(f, fieldnames=fields)
             w.writeheader()
             w.writerows(summary)
-        print(f"\nOzet (val IoU'ya gore sirali): {out_csv}")
+        print(f"\nSummary (sorted by val IoU): {out_csv}")
         for r in summary:
             print(f"  {r['experiment']:18s} s{r['seed']:<4} val IoU={r.get('val_vein_iou', 'N/A')}"
                   f"  test IoU={r.get('test_vein_iou', 'N/A')}")
