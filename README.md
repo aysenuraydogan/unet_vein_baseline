@@ -19,6 +19,7 @@ held-out test images that were never used for training.
 | `run_experiments.py` | Ablation runner: every experiment uses the same train/val/test split |
 | `predict_captures.py` | Pseudo-label prediction for our own Raspberry Pi camera captures |
 | `train_unet_documentation.md` | Detailed documentation of `train_unet.py` |
+| `siu2027/` | SİU 2027 study: consistency-based illumination-robust training, corruption benchmark and results ([README](siu2027/README.md)) |
 
 ## 1. Expected data
 
